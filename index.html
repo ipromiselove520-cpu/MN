@@ -1,0 +1,337 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>藥罐掃描同名統計器</title>
+  <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; margin: 0; padding: 16px; background: #f5f7fa; color: #222; }
+    h1 { font-size: 1.25rem; margin: 0 0 12px; }
+    .card { background: #fff; border-radius: 12px; padding: 14px; margin-bottom: 14px; box-shadow: 0 2px 8px rgba(0,0,0,0.06); }
+    .btn-row { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+    button, label.btn { background: #1a73e8; color: #fff; border: none; border-radius: 8px; padding: 10px 14px; font-size: 0.95rem; cursor: pointer; display: inline-block; }
+    button.secondary, label.btn.secondary { background: #5f6368; }
+    button.danger { background: #d93025; }
+    button.small { padding: 6px 10px; font-size: 0.85rem; }
+    input[type="file"] { display: none; }
+    #preview { max-width: 100%; max-height: 240px; border-radius: 8px; display: none; margin-top: 8px; }
+    .status { font-size: 0.9rem; color: #444; margin-top: 6px; line-height: 1.4; }
+    .candidates { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+    .chip { background: #e8f0fe; color: #174ea6; border: 1px solid #c2d7fe; border-radius: 999px; padding: 5px 10px; font-size: 0.85rem; cursor: pointer; }
+    table { width: 100%; border-collapse: collapse; margin-top: 8px; }
+    th, td { border-bottom: 1px solid #e0e0e0; padding: 8px 6px; text-align: left; font-size: 0.92rem; }
+    .count-badge { font-weight: bold; color: #1a73e8; }
+    .manual-add { display: flex; gap: 8px; margin-top: 10px; }
+    .manual-add input { flex: 1; padding: 8px 10px; border: 1px solid #ccc; border-radius: 8px; font-size: 0.95rem; }
+    .actions { display: flex; gap: 4px; flex-wrap: wrap; }
+  </style>
+</head>
+<body>
+  <h1>藥罐掃描同名統計器</h1>
+
+  <div class="card">
+    <div class="btn-row">
+      <label class="btn">
+        拍照掃描藥罐
+        <input id="cameraInput" type="file" accept="image/*" capture="environment" />
+      </label>
+      <label class="btn secondary">
+        選擇照片
+        <input id="galleryInput" type="file" accept="image/*" />
+      </label>
+      <button class="danger" type="button" onclick="clearAll()">清空統計</button>
+    </div>
+    <div class="status" id="statusText">請拍攝或選擇藥罐標籤照片（建議字體清楚、避免強烈反光）。</div>
+    <div class="candidates" id="candidatesBox"></div>
+    <img id="preview" alt="預覽圖片" />
+    <div class="manual-add">
+      <input id="manualName" type="text" placeholder="手動輸入或修正藥名／編號（例：E156 或 黃連阿膠湯）" onkeydown="if(event.key==='Enter') addManual()" />
+      <button type="button" onclick="addManual()">+1</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div style="display:flex; justify-content:space-between; align-items:center;">
+      <strong>同名統計結果（總計：<span id="totalCount">0</span> 罐）</strong>
+      <button class="secondary small" type="button" onclick="exportCSV()">匯出 CSV</button>
+    </div>
+    <table>
+      <thead>
+        <tr>
+          <th>藥品名稱／編號</th>
+          <th>數量</th>
+          <th>操作</th>
+        </tr>
+      </thead>
+      <tbody id="resultBody"></tbody>
+    </table>
+  </div>
+
+  <script>
+    const STORAGE_KEY = "medicine_bottle_stats_v1";
+    const stats = loadStats();
+    let ocrWorker = null;
+
+    function loadStats() {
+      try {
+        const raw = localStorage.getItem(STORAGE_KEY);
+        return raw ? JSON.parse(raw) : {};
+      } catch (e) {
+        return {};
+      }
+    }
+
+    function saveStats() {
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(stats));
+      } catch (e) {}
+    }
+
+    function normalizeName(raw) {
+      return raw
+        .normalize("NFKC")
+        .replace(/\s+/g, "")
+        .replace(/[【】\[\]（）()「」『』.,，。:：;；\-_／/]/g, "")
+        .toUpperCase();
+    }
+
+    function scoreCandidateLine(line) {
+      const normalized = normalizeName(line);
+      if (!normalized || normalized.length < 2) return -999;
+      if (/^(批號|效期|保存期限|製造日期|有效日期|淨重|容量|用法|用量)/.test(normalized)) return -100;
+      if (/^\d{6,8}$/.test(normalized)) return -50;
+
+      let score = 0;
+      if (/^[A-Z]{1,4}\d{1,5}$/.test(normalized)) score += 30;
+      if (/[\u4e00-\u9fff]{2,}/.test(normalized)) score += 20;
+      if (normalized.length >= 2 && normalized.length <= 16) score += 10;
+      return score;
+    }
+
+    function addItem(rawName, delta = 1) {
+      const cleaned = rawName.trim().normalize("NFKC");
+      if (!cleaned) return;
+      const key = normalizeName(cleaned);
+      if (!key) return;
+      if (!stats[key]) {
+        stats[key] = { label: cleaned, count: 0 };
+      }
+      stats[key].count += delta;
+      if (stats[key].count <= 0) {
+        delete stats[key];
+      }
+      saveStats();
+      renderTable();
+    }
+
+    function changeCount(key, delta) {
+      if (!stats[key]) return;
+      stats[key].count += delta;
+      if (stats[key].count <= 0) {
+        delete stats[key];
+      }
+      saveStats();
+      renderTable();
+    }
+
+    function renameOrMergeItem(key) {
+      const current = stats[key];
+      if (!current) return;
+      const nextLabel = prompt("修改名稱（若輸入已存在的名稱，數量會自動合併）：", current.label);
+      if (nextLabel === null) return;
+      const cleaned = nextLabel.trim().normalize("NFKC");
+      const nextKey = normalizeName(cleaned);
+      if (!nextKey) return alert("名稱不能為空。");
+
+      const oldCount = current.count;
+      delete stats[key];
+
+      if (stats[nextKey]) {
+        stats[nextKey].count += oldCount;
+      } else {
+        stats[nextKey] = { label: cleaned, count: oldCount };
+      }
+      saveStats();
+      renderTable();
+    }
+
+    function addManual() {
+      const input = document.getElementById("manualName");
+      addItem(input.value, 1);
+      input.value = "";
+      input.focus();
+    }
+
+    function clearAll() {
+      if (Object.keys(stats).length > 0 && !confirm("確定要清空目前所有統計資料嗎？")) {
+        return;
+      }
+      for (const k of Object.keys(stats)) delete stats[k];
+      saveStats();
+      renderTable();
+      document.getElementById("candidatesBox").innerHTML = "";
+      document.getElementById("statusText").textContent = "已清空統計資料。";
+    }
+
+    function renderTable() {
+      const tbody = document.getElementById("resultBody");
+      const entries = Object.entries(stats).sort((a, b) => b[1].count - a[1].count);
+      let total = 0;
+      tbody.innerHTML = "";
+      for (const [key, item] of entries) {
+        total += item.count;
+        const tr = document.createElement("tr");
+        tr.innerHTML = `
+          <td>${escapeHtml(item.label)}</td>
+          <td class="count-badge">${item.count}</td>
+          <td>
+            <div class="actions">
+              <button class="small" type="button" onclick="changeCount('${escapeJs(key)}', 1)">+1</button>
+              <button class="secondary small" type="button" onclick="changeCount('${escapeJs(key)}', -1)">-1</button>
+              <button class="secondary small" type="button" onclick="renameOrMergeItem('${escapeJs(key)}')">改名/合併</button>
+            </div>
+          </td>
+        `;
+        tbody.appendChild(tr);
+      }
+      document.getElementById("totalCount").textContent = total;
+    }
+
+    function exportCSV() {
+      const entries = Object.values(stats);
+      if (entries.length === 0) return alert("目前沒有統計資料可匯出。");
+      const lines = [
+        "名稱,數量",
+        ...entries.map(e => `"${String(e.label).replace(/"/g, '""')}",${e.count}`)
+      ];
+      const blob = new Blob(["\uFEFF" + lines.join("\n")], { type: "text/csv;charset=utf-8;" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "藥罐同名統計.csv";
+      a.click();
+      URL.revokeObjectURL(url);
+    }
+
+    function escapeHtml(str) {
+      return String(str).replace(/[&<>"']/g, m => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[m]));
+    }
+
+    function escapeJs(str) {
+      return String(str).replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+    }
+
+    function renderCandidates(lines) {
+      const box = document.getElementById("candidatesBox");
+      box.innerHTML = "";
+      lines.slice(0, 6).forEach(line => {
+        const chip = document.createElement("button");
+        chip.type = "button";
+        chip.className = "chip";
+        chip.textContent = `+1：${line}`;
+        chip.onclick = () => addItem(line, 1);
+        box.appendChild(chip);
+      });
+    }
+
+    async function resizeImageIfNeeded(file, maxSide = 1600) {
+      const img = new Image();
+      const url = URL.createObjectURL(file);
+      try {
+        await new Promise((resolve, reject) => {
+          img.onload = resolve;
+          img.onerror = reject;
+          img.src = url;
+        });
+        const { width, height } = img;
+        const scale = Math.min(1, maxSide / Math.max(width, height));
+        if (scale === 1) return file;
+
+        const canvas = document.createElement("canvas");
+        canvas.width = Math.round(width * scale);
+        canvas.height = Math.round(height * scale);
+        const ctx = canvas.getContext("2d");
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+
+        return await new Promise(resolve => {
+          canvas.toBlob(blob => resolve(blob || file), "image/jpeg", 0.9);
+        });
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    }
+
+    async function getWorker() {
+      const status = document.getElementById("statusText");
+      if (!ocrWorker) {
+        status.textContent = "首次載入繁體中文與英文辨識引擎中（約需數秒）...";
+        ocrWorker = await Tesseract.createWorker("chi_tra+eng", 1, {
+          logger: m => {
+            if (m.status === "recognizing text" && typeof m.progress === "number") {
+              status.textContent = `正在辨識文字（${Math.round(m.progress * 100)}%）...`;
+            }
+          }
+        });
+      }
+      return ocrWorker;
+    }
+
+    async function handleFile(file) {
+      if (!file) return;
+      const preview = document.getElementById("preview");
+      const status = document.getElementById("statusText");
+      const candidatesBox = document.getElementById("candidatesBox");
+      if (preview.dataset.objUrl) {
+        URL.revokeObjectURL(preview.dataset.objUrl);
+      }
+      const objUrl = URL.createObjectURL(file);
+      preview.dataset.objUrl = objUrl;
+      preview.src = objUrl;
+      preview.style.display = "block";
+      candidatesBox.innerHTML = "";
+      status.textContent = "正在準備圖片並辨識文字，請稍候...";
+
+      try {
+        const processed = await resizeImageIfNeeded(file);
+        const worker = await getWorker();
+        const { data } = await worker.recognize(processed);
+
+        const rawLines = (data.text || "")
+          .split(/\r?\n/)
+          .map(s => s.trim())
+          .filter(Boolean);
+
+        const ranked = rawLines
+          .map(line => ({ line, score: scoreCandidateLine(line) }))
+          .filter(x => x.score > -50)
+          .sort((a, b) => b.score - a.score)
+          .map(x => x.line);
+
+        if (ranked.length > 0) {
+          renderCandidates(ranked);
+          document.getElementById("manualName").value = ranked[0];
+          status.textContent = `辨識完成，請點選候選標籤 +1 或確認後按 +1。`;
+        } else {
+          status.textContent = "未辨識出明顯藥名或編號，請改手動輸入或重新拍攝清楚照片。";
+        }
+      } catch (err) {
+        console.error(err);
+        status.textContent = `辨識發生錯誤：${err && err.message ? err.message : "請確認網路連線或重新嘗試"}`;
+      }
+    }
+
+    document.getElementById("cameraInput").addEventListener("change", e => {
+      handleFile(e.target.files && e.target.files[0]);
+      e.target.value = "";
+    });
+
+    document.getElementById("galleryInput").addEventListener("change", e => {
+      handleFile(e.target.files && e.target.files[0]);
+      e.target.value = "";
+    });
+
+    renderTable();
+  </script>
+</body>
+</html>
